@@ -82,6 +82,21 @@ namespace MingRay
         [SerializeField, HideInInspector]
         private GradientType gradientType = GradientType.CentralDifference;
 
+        // Empty space skipping: Skip regions of the volume that are known to be invisible (requires some pre-processing).
+        [SerializeField, HideInInspector]
+        private bool emptySpaceSkippingEnabled = false;
+
+        [System.NonSerialized]
+        private VolumeMinMaxGrid minMaxGrid = null;
+        [System.NonSerialized]
+        private OccupancyGrid occupancyGrid = null;
+        [System.NonSerialized]
+        private Object lastOccupancyTF = null;
+        [System.NonSerialized]
+        private int lastOccupancyTFVersion = -1;
+        [System.NonSerialized]
+        private bool emptySpaceSkippingRefreshPending = false;
+
         private CrossSectionManager crossSectionManager;
 
         private SemaphoreSlim updateMatLock = new SemaphoreSlim(1, 1);
@@ -488,6 +503,26 @@ namespace MingRay
             }
         }
 
+        public bool GetEmptySpaceSkippingEnabled()
+        {
+            return emptySpaceSkippingEnabled;
+        }
+
+        /// <summary>
+        /// Enable/disable empty space skipping.
+        /// When enabled, a coarse grid of the volume is used to skip regions that are invisible (based on the visibility window and transfer function).
+        /// This can significantly improve performance for datasets with a lot of empty space, but requires some pre-processing on the CPU.
+        /// Not used when an overlay volume is rendered.
+        /// </summary>
+        public void SetEmptySpaceSkippingEnabled(bool enable)
+        {
+            if (enable != emptySpaceSkippingEnabled)
+            {
+                emptySpaceSkippingEnabled = enable;
+                UpdateMaterialProperties();
+            }
+        }
+
         public float GetSamplingRateMultiplier()
         {
             return samplingRateMultiplier;
@@ -538,10 +573,14 @@ namespace MingRay
                 Texture3D dataTexture = await dataset.GetDataTextureAsync(progressHandler);
                 Texture3D gradientTexture = useGradientTexture ? await dataset.GetGradientTextureAsync(progressHandler) : null;
                 Texture3D secondaryDataTexture = secondaryDataset ? await secondaryDataset?.GetDataTextureAsync(progressHandler) : null;
+                if (emptySpaceSkippingEnabled)
+                    minMaxGrid = await dataset.GetMinMaxGridAsync(progressHandler);
                 UpdateMatInternal(dataTexture, gradientTexture, secondaryDataTexture);
+                UpdateEmptySpaceSkipping();
             }
             finally
             {
+                emptySpaceSkippingRefreshPending = false;
                 updateMatLock.Release();
             }
         }
@@ -653,6 +692,101 @@ namespace MingRay
                 meshRenderer.sharedMaterial.DisableKeyword("CUBIC_INTERPOLATION_ON");
         }
 
+        private void UpdateEmptySpaceSkipping()
+        {
+            Material material = meshRenderer.sharedMaterial;
+
+            // Overlay volumes can make otherwise invisible regions visible, so skipping based on the primary volume is not safe.
+            bool overlayActive = material.IsKeywordEnabled("MULTIVOLUME_OVERLAY");
+            if (!emptySpaceSkippingEnabled || overlayActive || minMaxGrid == null)
+            {
+                material.DisableKeyword("EMPTY_SPACE_SKIPPING_ON");
+                return;
+            }
+
+            if (occupancyGrid == null)
+                occupancyGrid = new OccupancyGrid();
+
+            // In DVR mode, visibility depends on the transfer function. In MIP and isosurface mode, only the visibility window matters.
+            bool[] visibleMask = null;
+            if (renderMode == RenderMode.DirectVolumeRendering)
+            {
+                lastOccupancyTF = GetActiveTransferFunction(out lastOccupancyTFVersion);
+                visibleMask = GetVisibleTransferFunctionMask();
+            }
+            occupancyGrid.Update(minMaxGrid, visibleMask, visibilityWindow.x, visibilityWindow.y);
+
+            material.SetTexture("_OccupancyTex", occupancyGrid.Texture);
+            material.SetVector("_OccupancyGridSize", new Vector3(minMaxGrid.gridX, minMaxGrid.gridY, minMaxGrid.gridZ));
+            material.SetVector("_OccupancyBrickScale", new Vector3(minMaxGrid.dimX, minMaxGrid.dimY, minMaxGrid.dimZ) / minMaxGrid.brickSize);
+            material.SetVector("_OccupiedBoundsMin", occupancyGrid.BoundsMin);
+            material.SetVector("_OccupiedBoundsMax", occupancyGrid.BoundsMax);
+            material.EnableKeyword("EMPTY_SPACE_SKIPPING_ON");
+        }
+
+        private Object GetActiveTransferFunction(out int version)
+        {
+            if (tfRenderMode == TFRenderMode.TF2D)
+            {
+                version = transferFunction2D != null ? transferFunction2D.Version : -1;
+                return transferFunction2D;
+            }
+            version = transferFunction != null ? transferFunction.Version : -1;
+            return transferFunction;
+        }
+
+        // For each transfer function texel along the density axis: whether it has any non-zero opacity (for any gradient magnitude, in the 2D case).
+        private bool[] GetVisibleTransferFunctionMask()
+        {
+            Texture2D tfTexture = tfRenderMode == TFRenderMode.TF2D ? transferFunction2D?.GetTexture() : transferFunction?.GetTexture();
+            if (tfTexture == null)
+                return null;
+
+            int width = tfTexture.width;
+            int height = tfTexture.height;
+            Color[] pixels = tfTexture.GetPixels();
+            bool[] mask = new bool[width];
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    if (pixels[x + y * width].a > 0.0f)
+                        mask[x] = true;
+                }
+            }
+            return mask;
+        }
+
+        // Detects changes that require the occupancy grid to be updated, but which are not reported to this object
+        //  (such as the transfer function being edited in the transfer function editor).
+        private void PollEmptySpaceSkipping()
+        {
+            if (!emptySpaceSkippingEnabled || dataset == null || meshRenderer == null || meshRenderer.sharedMaterial == null)
+                return;
+
+            // The grid is not serialised, so it needs to be rebuilt after a domain reload.
+            if (minMaxGrid == null)
+            {
+                if (!emptySpaceSkippingRefreshPending)
+                {
+                    emptySpaceSkippingRefreshPending = true;
+                    UpdateMaterialProperties();
+                }
+                return;
+            }
+
+            // Not in use (overlay volume active)
+            if (!meshRenderer.sharedMaterial.IsKeywordEnabled("EMPTY_SPACE_SKIPPING_ON"))
+                return;
+
+            if (renderMode == RenderMode.DirectVolumeRendering)
+            {
+                Object tf = GetActiveTransferFunction(out int tfVersion);
+                if (tf != lastOccupancyTF || tfVersion != lastOccupancyTFVersion)
+                    UpdateEmptySpaceSkipping();
+            }
+        }
+
         private void Awake()
         {
             // TODO: Remove this after some time. This is to avoid breaking old serialised objects from before volumeContainerObject was added.
@@ -663,6 +797,40 @@ namespace MingRay
         {
             UpdateMaterialProperties();
         }
+
+        private void OnEnable()
+        {
+#if UNITY_EDITOR
+            UnityEditor.EditorApplication.update += OnEditorUpdate;
+#endif
+        }
+
+        private void OnDisable()
+        {
+#if UNITY_EDITOR
+            UnityEditor.EditorApplication.update -= OnEditorUpdate;
+#endif
+        }
+
+        private void OnDestroy()
+        {
+            occupancyGrid?.Release();
+            occupancyGrid = null;
+        }
+
+        private void Update()
+        {
+            if (Application.isPlaying)
+                PollEmptySpaceSkipping();
+        }
+
+#if UNITY_EDITOR
+        private void OnEditorUpdate()
+        {
+            if (this != null && !Application.isPlaying)
+                PollEmptySpaceSkipping();
+        }
+#endif
 
         public void OnValidate()
         {

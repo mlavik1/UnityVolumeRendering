@@ -17,6 +17,14 @@ namespace MingRay
         protected Texture2D texture = null;
         private Color[] tfCols;
 
+        [NonSerialized]
+        private int version = 0;
+
+        /// <summary>
+        /// Incremented every time the texture is regenerated. Used to detect changes.
+        /// </summary>
+        public int Version => version;
+
         private const int TEXTURE_WIDTH = 1024;
         private const int TEXTURE_HEIGHT = 2;
 
@@ -98,6 +106,7 @@ namespace MingRay
             texture.wrapMode = TextureWrapMode.Clamp;
             texture.SetPixels(tfCols);
             texture.Apply();
+            version++;
         }
 
         public Color GetColour(float x)

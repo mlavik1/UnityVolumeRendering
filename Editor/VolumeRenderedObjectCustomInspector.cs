@@ -259,6 +259,7 @@ namespace MingRay
 
                 volrendObj.SetCubicInterpolationEnabled(GUILayout.Toggle(volrendObj.GetCubicInterpolationEnabled(), "Enable cubic interpolation (better quality)"));
                 volrendObj.SetSamplingRateMultiplier(EditorGUILayout.Slider("Sampling rate multiplier", volrendObj.GetSamplingRateMultiplier(), 0.2f, 2.0f));
+                volrendObj.SetEmptySpaceSkippingEnabled(GUILayout.Toggle(volrendObj.GetEmptySpaceSkippingEnabled(), new GUIContent("Enable empty space skipping", "Skip invisible regions of the volume. Faster rendering for datasets with a lot of empty space, at the cost of some pre-processing. Not used with overlay volumes.")));
             }
         }
         private static async void ImportImageFileDataset(VolumeRenderedObject targetObject, UnityAction<VolumeDataset> onLoad)

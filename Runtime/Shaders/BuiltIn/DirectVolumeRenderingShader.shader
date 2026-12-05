@@ -17,6 +17,11 @@
         _SecondaryTFTex("Transfer Function Texture for secondary volume", 2D) = "" {}
         [HideInInspector] _ShadowVolumeTextureSize("Shadow volume dimensions", Vector) = (1, 1, 1)
         [HideInInspector] _TextureSize("Dataset dimensions", Vector) = (1, 1, 1)
+        _OccupancyTex("Occupancy grid for empty space skipping (Generated)", 3D) = "" {}
+        [HideInInspector] _OccupancyGridSize("Occupancy grid dimensions", Vector) = (1, 1, 1)
+        [HideInInspector] _OccupancyBrickScale("Occupancy grid bricks per unit", Vector) = (1, 1, 1)
+        [HideInInspector] _OccupiedBoundsMin("Bounds of occupied region (min)", Vector) = (0, 0, 0)
+        [HideInInspector] _OccupiedBoundsMax("Bounds of occupied region (max)", Vector) = (1, 1, 1)
 }
     SubShader
     {
@@ -41,6 +46,7 @@
             #pragma multi_compile __ CUBIC_INTERPOLATION_ON
             #pragma multi_compile __ SECONDARY_VOLUME_ON
             #pragma multi_compile MULTIVOLUME_NONE MULTIVOLUME_OVERLAY MULTIVOLUME_ISOLATE
+            #pragma multi_compile_local __ EMPTY_SPACE_SKIPPING_ON
             #pragma multi_compile_instancing
             #pragma vertex vert
             #pragma fragment frag

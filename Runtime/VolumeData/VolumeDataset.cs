@@ -44,6 +44,10 @@ namespace MingRay
         private SemaphoreSlim createDataTextureLock = new SemaphoreSlim(1, 1);
         private SemaphoreSlim createGradientTextureLock = new SemaphoreSlim(1, 1);
 
+        [NonSerialized]
+        private VolumeMinMaxGrid minMaxGrid = null;
+        private SemaphoreSlim createMinMaxGridLock = new SemaphoreSlim(1, 1);
+
         [SerializeField, FormerlySerializedAs("scaleX")]
         private float scaleX_deprecated = 1.0f;
         [SerializeField, FormerlySerializedAs("scaleY")]
@@ -78,6 +82,7 @@ namespace MingRay
 
         public void RecreateDataTexture()
         {
+            minMaxGrid = null;
             dataTexture = AsyncHelper.RunSync<Texture3D>(() => CreateTextureInternalAsync(NullProgressHandler.instance));
         }
 
@@ -162,6 +167,31 @@ namespace MingRay
             return gradientTexture;
         }
 
+        /// <summary>
+        /// Gets the min/max brick grid used for empty space skipping.
+        /// Will create it if it does not exist, without blocking the main thread.
+        /// </summary>
+        public async Task<VolumeMinMaxGrid> GetMinMaxGridAsync(IProgressHandler progressHandler = null)
+        {
+            if (minMaxGrid == null)
+            {
+                await createMinMaxGridLock.WaitAsync();
+                try
+                {
+                    if (minMaxGrid == null)
+                    {
+                        progressHandler?.ReportProgress(0.0f, "Building empty space skipping grid");
+                        minMaxGrid = await Task.Run(() => VolumeMinMaxGrid.Create(this));
+                    }
+                }
+                finally
+                {
+                    createMinMaxGridLock.Release();
+                }
+            }
+            return minMaxGrid;
+        }
+
         public float GetMinDataValue()
         {
             if (minDataValue == float.MaxValue)
@@ -178,6 +208,7 @@ namespace MingRay
 
         public void RecalculateBounds()
         {
+            minMaxGrid = null;
             CalculateValueBounds(new NullProgressHandler());
         }
 

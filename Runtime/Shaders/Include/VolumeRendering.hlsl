@@ -30,6 +30,14 @@ float _LightingGradientThresholdEnd;
 
 float _SamplingRateMultiplier;
 
+#if EMPTY_SPACE_SKIPPING_ON
+Texture3D _OccupancyTex;      // One texel per brick: > 0 if the brick may contain visible samples
+float3 _OccupancyGridSize;    // Number of bricks along each axis
+float3 _OccupancyBrickScale;  // Number of bricks per unit (texture coordinates)
+float3 _OccupiedBoundsMin;    // Bounding box of all occupied bricks (texture coordinates)
+float3 _OccupiedBoundsMax;
+#endif
+
 #if CROSS_SECTION_ON
 #include "VolumeCutout.cginc"
 #else
@@ -45,6 +53,7 @@ struct RayInfo
     float3 endPos;
     float3 direction;
     float2 aabbInters;
+    bool isEmpty; // True if the ray doesn't intersect any visible part of the volume
 };
 
 struct RaymarchInfo
@@ -106,6 +115,25 @@ RayInfo getRayBack2Front(float3 vertexLocal)
     }
 
     ray.endPos = ray.startPos + ray.direction * ray.aabbInters.y;
+    ray.isEmpty = false;
+
+#if EMPTY_SPACE_SKIPPING_ON
+    // Clip the ray to the bounding box of the occupied (potentially visible) region
+    const float2 occupiedInters = intersectAABB(ray.startPos, ray.direction, _OccupiedBoundsMin, _OccupiedBoundsMax);
+    const float tNear = max(occupiedInters.x, 0.0f);
+    const float tFar = min(occupiedInters.y, ray.aabbInters.y);
+    if (tFar > tNear)
+    {
+        ray.endPos = ray.startPos + ray.direction * tFar;
+        ray.startPos = ray.startPos + ray.direction * tNear;
+        ray.aabbInters = float2(tNear, tFar);
+    }
+    else
+    {
+        // Keep the original start/end positions, so the depth output stays the same as for any other ray that doesn't hit anything.
+        ray.isEmpty = true;
+    }
+#endif
     return ray;
 }
 
@@ -126,8 +154,45 @@ RaymarchInfo initRaymarch(RayInfo ray, int maxNumSteps)
     raymarchInfo.stepSize = 1.732f/*greatest distance in box*/ / maxNumSteps;
     raymarchInfo.numSteps = (int)clamp(abs(ray.aabbInters.x - ray.aabbInters.y) / raymarchInfo.stepSize, 1, maxNumSteps);
     raymarchInfo.numStepsRecip = 1.0 / raymarchInfo.numSteps;
+#if EMPTY_SPACE_SKIPPING_ON
+    if (ray.isEmpty)
+    {
+        raymarchInfo.numSteps = 0;
+        raymarchInfo.numStepsRecip = 1.0;
+    }
+#endif
     return raymarchInfo;
 }
+
+#if EMPTY_SPACE_SKIPPING_ON
+// Number of raymarching steps per unit distance (texture coordinates). Must be called after any jittering of the start position.
+float getStepsPerUnit(RayInfo ray, RaymarchInfo raymarchInfo)
+{
+    return raymarchInfo.numSteps / max(length(ray.endPos - ray.startPos), 1e-6);
+}
+
+// Checks if the sample position is inside an empty (invisible) brick.
+// If so, outputs the index of the first step after the ray exits the brick.
+// The step index is rounded up, so that the sample positions are the same as when not skipping.
+bool isInEmptyBrick(float3 pos, float3 dir, float stepsPerUnit, int iStep, out int nextStep)
+{
+    nextStep = iStep;
+    const int3 brick = clamp(int3(floor(pos * _OccupancyBrickScale)), int3(0, 0, 0), int3(_OccupancyGridSize) - 1);
+    if (_OccupancyTex.Load(int4(brick, 0)).r > 0.0)
+        return false;
+
+    // Find the distance to where the ray exits the brick
+    const float3 brickMin = brick / _OccupancyBrickScale;
+    const float3 brickMax = (brick + 1) / _OccupancyBrickScale;
+    const float3 dirSafe = dir + step(abs(dir), 1e-6) * 1e-6; // Avoid division by zero
+    const float3 tExit = (lerp(brickMin, brickMax, step(0.0, dirSafe)) - pos) / dirSafe;
+    const float exitDist = min(min(tExit.x, tExit.y), tExit.z);
+
+    // Always advance at least one step, to guarantee progress
+    nextStep = max(iStep + 1, (int)ceil(iStep + exitDist * stepsPerUnit));
+    return true;
+}
+#endif
 
 // Gets the colour from a 1D Transfer Function (x = density)
 float4 getTF1DColour(float density)
@@ -248,12 +313,25 @@ volrend_result volrend_dvr(float3 vertexLocal, float2 uv)
     // Create a small random offset in order to remove artifacts
     ray.startPos += (JITTER_FACTOR * ray.direction * raymarchInfo.stepSize) * getNoise(float2(uv.x, uv.y)).r;
 
+#if EMPTY_SPACE_SKIPPING_ON
+    const float stepsPerUnit = getStepsPerUnit(ray, raymarchInfo);
+#endif
+
     float4 col = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float tDepth = raymarchInfo.numStepsRecip * (raymarchInfo.numSteps - 1);
     for (int iStep = 0; iStep < raymarchInfo.numSteps; iStep++)
     {
         const float t = iStep * raymarchInfo.numStepsRecip;
         const float3 currPos = lerp(ray.startPos, ray.endPos, t);
+
+#if EMPTY_SPACE_SKIPPING_ON
+        int nextStep;
+        if (isInEmptyBrick(currPos, ray.direction, stepsPerUnit, iStep, nextStep))
+        {
+            iStep = nextStep - 1; // Incremented by the loop
+            continue;
+        }
+#endif
 
         // Perform slice culling (cross section plane)
 #ifdef CROSS_SECTION_ON
@@ -356,13 +434,26 @@ volrend_result volrend_mip(float3 vertexLocal, float2 uv)
     RayInfo ray = getRayBack2Front(vertexLocal);
     RaymarchInfo raymarchInfo = initRaymarch(ray, samplingRate);
 
+#if EMPTY_SPACE_SKIPPING_ON
+    const float stepsPerUnit = getStepsPerUnit(ray, raymarchInfo);
+#endif
+
     float maxDensity = 0.0f;
     float3 maxDensityPos = ray.startPos;
     for (int iStep = 0; iStep < raymarchInfo.numSteps; iStep++)
     {
         const float t = iStep * raymarchInfo.numStepsRecip;
         const float3 currPos = lerp(ray.startPos, ray.endPos, t);
-        
+
+#if EMPTY_SPACE_SKIPPING_ON
+        int nextStep;
+        if (isInEmptyBrick(currPos, ray.direction, stepsPerUnit, iStep, nextStep))
+        {
+            iStep = nextStep - 1; // Incremented by the loop
+            continue;
+        }
+#endif
+
 #ifdef CROSS_SECTION_ON
         if (IsCutout(currPos))
             continue;
@@ -398,12 +489,25 @@ volrend_result volrend_surf(float3 vertexLocal, float2 uv)
     // Create a small random offset in order to remove artifacts
     ray.startPos = ray.startPos + (JITTER_FACTOR * ray.direction * raymarchInfo.stepSize) * getNoise(float2(uv.x, uv.y)).r;
 
+#if EMPTY_SPACE_SKIPPING_ON
+    const float stepsPerUnit = getStepsPerUnit(ray, raymarchInfo);
+#endif
+
     float4 col = float4(0,0,0,0);
     for (int iStep = 0; iStep < raymarchInfo.numSteps; iStep++)
     {
         const float t = iStep * raymarchInfo.numStepsRecip;
         const float3 currPos = lerp(ray.startPos, ray.endPos, t);
-        
+
+#if EMPTY_SPACE_SKIPPING_ON
+        int nextStep;
+        if (isInEmptyBrick(currPos, ray.direction, stepsPerUnit, iStep, nextStep))
+        {
+            iStep = nextStep - 1; // Incremented by the loop
+            continue;
+        }
+#endif
+
 #ifdef CROSS_SECTION_ON
         if (IsCutout(currPos))
             continue;

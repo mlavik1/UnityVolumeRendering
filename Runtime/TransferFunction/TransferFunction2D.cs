@@ -24,6 +24,14 @@ namespace MingRay
 
         private Texture2D texture = null;
 
+        [NonSerialized]
+        private int version = 0;
+
+        /// <summary>
+        /// Incremented every time the texture is regenerated. Used to detect changes.
+        /// </summary>
+        public int Version => version;
+
         private const int TEXTURE_WIDTH = 512;
         private const int TEXTURE_HEIGHT = 512;
 
@@ -80,6 +88,7 @@ namespace MingRay
             texture.wrapMode = TextureWrapMode.Clamp;
             texture.SetPixels(cols);
             texture.Apply();
+            version++;
         }
     }
 
