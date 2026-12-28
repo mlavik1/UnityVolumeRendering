@@ -4,6 +4,7 @@
 <!-- TOC -->
 
 - [Render Mode](#render-mode)
+- [Visible value range](#visible-value-range)
 - [Lighting](#lighting)
 - [Shadow volumes](#shadow-volumes)
 - [Cubic interpolation](#cubic-interpolation)
@@ -23,6 +24,21 @@ There are 3 render modes:
 - Direct Volume Rendering (raymarching, using transfer functions)
 - Maximum Intensity Projection (shows the maximum density)
 - Isosurface Rendering (raymarching, stops when it hits a surface)
+
+## Visible value range
+
+Voxels with values outside of the visible value range are not rendered. The slider in the inspector uses normalised values, where 0.0 is the lowest and 1.0 is the highest value in the dataset.
+
+From code, you can set the range using either normalised values or original data values (usually Hounsfield units, for CT scans):
+
+```csharp
+// Normalised values
+volumeRenderedObject.SetVisibilityWindow(0.4f, 1.0f);
+// Original data values
+volumeRenderedObject.SetVisibilityWindowFromDataValues(300.0f, 2000.0f);
+```
+
+Changing the render mode resets the visible value range.
 
 ## Lighting
 
