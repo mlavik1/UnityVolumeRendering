@@ -443,6 +443,19 @@ namespace MingRay
             }
         }
 
+        /// <summary>
+        /// Sets the visible value range, using original data values (usually Hounsfield units, for CT scans) instead of normalised values.
+        /// Values outside of the dataset's min/max data value are clamped.
+        /// </summary>
+        /// <param name="minDataValue">Minimum visible data value.</param>
+        /// <param name="maxDataValue">Maximum visible data value.</param>
+        public void SetVisibilityWindowFromDataValues(float minDataValue, float maxDataValue)
+        {
+            float datasetMin = dataset.GetMinDataValue();
+            float datasetMax = dataset.GetMaxDataValue();
+            SetVisibilityWindow(Mathf.InverseLerp(datasetMin, datasetMax, minDataValue), Mathf.InverseLerp(datasetMin, datasetMax, maxDataValue));
+        }
+
         public Vector2 GetVisibilityWindow()
         {
             return visibilityWindow;
